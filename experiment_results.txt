@@ -1,0 +1,18 @@
+
+Config: Hidden=50, Blocks=2
+Recall@10: 0.0800
+Recall@20: 0.1600
+NDCG@10: 0.0354
+NDCG@20: 0.0556
+
+Config: Hidden=100, Blocks=2
+Recall@10: 0.0800
+Recall@20: 0.1700
+NDCG@10: 0.0327
+NDCG@20: 0.0556
+
+Config: Hidden=50, Blocks=4
+Recall@10: 0.1300
+Recall@20: 0.2400
+NDCG@10: 0.0583
+NDCG@20: 0.0873
