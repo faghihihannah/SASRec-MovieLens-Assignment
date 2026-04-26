@@ -1,11 +1,8 @@
-"""Launch main2.py for a small sweep over SASRec hyperparameters.
-
-Appends one JSON-per-run record into experiment_results.txt.
-"""
+"""Run main2.py over a small set of SASRec configurations and let each call
+append its own JSON record to experiment_results.txt."""
 import subprocess
 import sys
 
-# (tag, extra CLI flags)
 CONFIGS = [
     ("baseline",       []),
     ("blocks_1",       ["--num_blocks", "1"]),
@@ -15,7 +12,7 @@ CONFIGS = [
     ("maxlen_200",     ["--maxlen", "200"]),
 ]
 
-COMMON = ["--num_epochs", "50", "--patience", "5", "--eval_users", "500"]
+COMMON = ["--num_epochs", "50", "--patience", "5"]
 
 for tag, extra in CONFIGS:
     cmd = [sys.executable, "main2.py", "--tag", tag] + COMMON + extra

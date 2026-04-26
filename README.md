@@ -13,9 +13,6 @@ PyTorch implementation of **Self-Attentive Sequential Recommendation**
 ├── experiment_results.txt    JSONL log of all runs (appended to every run)
 ├── sasrec_best_model.pth     Best-validation weights from the last run
 ├── report.pdf                Experiment report (LNCS format)
-├── main.py, model.py,
-│   data_utils.py,
-│   train_eval.py             Earlier scaffolding kept for reference
 └── README.md                 This file
 ```
 
@@ -63,7 +60,7 @@ Useful flags:
 | `--lr`            | 1e-3    | Adam learning rate                   |
 | `--num_epochs`    | 50      | max epochs                           |
 | `--patience`      | 5       | early-stop patience on val NDCG@10   |
-| `--eval_users`    | 500     | users sampled per evaluation         |
+| `--eval_users`    | 0       | 0 = evaluate on all users; >0 = subsample (validation-time speedup) |
 | `--device`        | auto    | `cuda`, `mps`, `cpu`, or `auto`      |
 | `--seed`          | 42      | RNG seed                             |
 | `--tag`           | default | label written to the results file    |
@@ -83,9 +80,12 @@ The sweep used in the report finishes in roughly 15 minutes on CPU.
 
 ## Evaluation protocol
 
-For every sampled user we rank the held-out item against 100 random
-items the user has not interacted with (the standard SASRec protocol)
-and report Recall@{10,20} and NDCG@{10,20}.
+For every user we score the held-out item against the entire item
+catalogue. Items already in the user's history (train + val + test,
+excluding the target) are masked with `-inf` so they cannot displace
+the held-out target. The rank of the target is the number of items
+with a strictly higher score; we report Recall@{10,20} and
+NDCG@{10,20} averaged over all users.
 
 ## Reading the results file
 

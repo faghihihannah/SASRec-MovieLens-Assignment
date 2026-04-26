@@ -1,20 +1,13 @@
-"""
-SASRec on MovieLens 1M.
-Implements Self-Attentive Sequential Recommendation (Kang & McAuley, 2018).
+"""SASRec on MovieLens 1M (Kang & McAuley, ICDM 2018).
 
-Usage:
-    python main2.py                                 # single run with default config
-    python main2.py --hidden_units 64 --num_blocks 2 --num_heads 2 --maxlen 100
-
-Outputs:
-    sasrec_best_model.pth        # best-val weights
-    experiment_results.txt       # appended test metrics for every run
+Run with `python main2.py [flags]`. Each run appends a JSON record with the
+final test metrics to experiment_results.txt and overwrites
+sasrec_best_model.pth with the best-validation weights.
 """
 
 import argparse
 import copy
 import json
-import os
 import random
 import time
 from collections import defaultdict
@@ -23,11 +16,9 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
-# ---------------------------------------------------------------------------
-# 1. CONFIG
-# ---------------------------------------------------------------------------
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument('--data_path',   default='ratings.dat')
@@ -40,8 +31,9 @@ def parse_args():
     p.add_argument('--lr',          type=float, default=1e-3)
     p.add_argument('--num_epochs',  type=int, default=50)
     p.add_argument('--patience',    type=int, default=5)
-    p.add_argument('--num_neg_eval',type=int, default=100)
-    p.add_argument('--eval_users',  type=int, default=500)
+    p.add_argument('--eval_users',  type=int, default=0,
+                   help='subsample N users during evaluation (0 = all users). '
+                        'Use a small value during training for fast validation.')
     p.add_argument('--seed',        type=int, default=42)
     p.add_argument('--device',      default='auto')
     p.add_argument('--tag',         default='default',
@@ -67,22 +59,16 @@ def set_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
-# ---------------------------------------------------------------------------
-# 2. DATA PREPROCESSING
-# ---------------------------------------------------------------------------
 def load_data(fname: str):
-    """
-    Loads MovieLens 1M ratings file, converts to implicit feedback
-    (rating >= 4), filters users with < 5 interactions, builds
-    chronologically ordered per-user sequences, and does a
-    leave-one-out split (train / val / test).
-    """
+    """Read ratings.dat, drop ratings < 4, drop users with < 5 positives,
+    re-index items to 1..N (0 = padding), sort each user's history by
+    timestamp, then leave-one-out split into (train, val, test)."""
     df = pd.read_table(fname, sep='::', header=None, engine='python',
                        names=['u', 'i', 'r', 't'])
-    df = df[df['r'] >= 4]                                       # implicit feedback
+    df = df[df['r'] >= 4]
 
     counts = df.groupby('u').size()
-    df = df[df['u'].isin(counts[counts >= 5].index)]             # min 5 interactions
+    df = df[df['u'].isin(counts[counts >= 5].index)]
 
     item_map = {old: i + 1 for i, old in enumerate(df['i'].unique())}
     df['i'] = df['i'].map(item_map)
@@ -103,40 +89,81 @@ def load_data(fname: str):
     return train, val, test, usernum, itemnum
 
 
-# ---------------------------------------------------------------------------
-# 3. SASREC MODEL
-# ---------------------------------------------------------------------------
+class SASRecBlock(nn.Module):
+    """Pre-LayerNorm self-attention block (causal MHA + position-wise FFN,
+    each with a residual). Hand-written so the same code path runs for any
+    num_heads -- nn.TransformerEncoderLayer's fused fast path mishandles the
+    combination of causal mask + key-padding mask in eval mode."""
+
+    def __init__(self, hidden_units: int, num_heads: int, dropout_rate: float):
+        super().__init__()
+        assert hidden_units % num_heads == 0, \
+            f"hidden_units ({hidden_units}) must be divisible by num_heads ({num_heads})"
+        self.num_heads = num_heads
+        self.head_dim  = hidden_units // num_heads
+        self.scale     = self.head_dim ** -0.5
+
+        self.attn_norm     = nn.LayerNorm(hidden_units, eps=1e-8)
+        self.qkv           = nn.Linear(hidden_units, hidden_units * 3)
+        self.attn_proj     = nn.Linear(hidden_units, hidden_units)
+        self.attn_dropout  = nn.Dropout(dropout_rate)
+        self.resid_dropout = nn.Dropout(dropout_rate)
+
+        self.ffn_norm = nn.LayerNorm(hidden_units, eps=1e-8)
+        self.ffn = nn.Sequential(
+            nn.Linear(hidden_units, hidden_units),
+            nn.ReLU(),
+            nn.Dropout(dropout_rate),
+            nn.Linear(hidden_units, hidden_units),
+            nn.Dropout(dropout_rate),
+        )
+
+    def forward(self, x: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
+        # attn_mask is [B, 1, L, L] bool, True blocks the (q, k) pair.
+        B, L, H = x.shape
+        h = self.attn_norm(x)
+        qkv = self.qkv(h).view(B, L, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        scores = (q @ k.transpose(-2, -1)) * self.scale
+        scores = scores.masked_fill(attn_mask, float('-inf'))
+        attn = F.softmax(scores, dim=-1)
+        # All-padding queries give a row of -inf -> softmax NaN. Replace with 0;
+        # those positions are masked out of the loss anyway.
+        attn = torch.nan_to_num(attn, nan=0.0)
+        attn = self.attn_dropout(attn)
+
+        out = attn @ v
+        out = out.transpose(1, 2).contiguous().view(B, L, H)
+        out = self.resid_dropout(self.attn_proj(out))
+        x = x + out
+        x = x + self.ffn(self.ffn_norm(x))
+        return x
+
+
 class SASRec(nn.Module):
-    """
-    Item + positional embeddings -> stack of self-attention blocks with
-    a causal mask -> per-position hidden state used to score candidate
-    items via dot product against the shared item embedding table.
-    """
+    """Item + position embeddings, a stack of causal self-attention blocks,
+    and a tied scoring head (dot product against the item embedding table)."""
+
     def __init__(self, item_count, max_len, hidden_units, num_blocks,
                  num_heads, dropout_rate, device):
         super().__init__()
-        self.device = device
+        self.device  = device
         self.max_len = max_len
 
         self.item_emb = nn.Embedding(item_count + 1, hidden_units, padding_idx=0)
         self.pos_emb  = nn.Embedding(max_len, hidden_units)
         self.emb_dropout = nn.Dropout(p=dropout_rate)
 
-        # Pre-LayerNorm matches the original SASRec paper.
         self.attention_layers = nn.ModuleList([
-            nn.TransformerEncoderLayer(
-                d_model=hidden_units,
-                nhead=num_heads,
-                dim_feedforward=hidden_units,
-                dropout=dropout_rate,
-                activation='relu',
-                batch_first=True,
-                norm_first=True,
-            ) for _ in range(num_blocks)
+            SASRecBlock(hidden_units, num_heads, dropout_rate)
+            for _ in range(num_blocks)
         ])
         self.last_layernorm = nn.LayerNorm(hidden_units, eps=1e-8)
 
-        # Xavier init on embeddings (keep pad row at zero).
         nn.init.xavier_normal_(self.item_emb.weight.data[1:])
         nn.init.xavier_normal_(self.pos_emb.weight.data)
 
@@ -146,13 +173,14 @@ class SASRec(nn.Module):
         positions = torch.arange(log_seqs_np.shape[1], device=self.device).unsqueeze(0)
         x = self.emb_dropout(x + self.pos_emb(positions))
 
-        pad_mask = torch.BoolTensor(log_seqs_np == 0).to(self.device)
-        sz = log_seqs_np.shape[1]
-        causal_mask = torch.triu(torch.ones(sz, sz, device=self.device),
-                                 diagonal=1).bool()
+        L = log_seqs_np.shape[1]
+        causal = torch.triu(torch.ones(L, L, device=self.device, dtype=torch.bool),
+                            diagonal=1)
+        pad = torch.from_numpy(log_seqs_np == 0).to(self.device)
+        attn_mask = causal[None, None, :, :] | pad[:, None, None, :]
 
         for layer in self.attention_layers:
-            x = layer(x, src_mask=causal_mask, src_key_padding_mask=pad_mask)
+            x = layer(x, attn_mask)
         return self.last_layernorm(x)
 
     def predict(self, log_seqs_np, candidate_items):
@@ -161,14 +189,11 @@ class SASRec(nn.Module):
         return cand_emb.matmul(feat.unsqueeze(-1)).squeeze(-1)
 
 
-# ---------------------------------------------------------------------------
-# 4. EVALUATION  (Recall@10/20, NDCG@10/20)
-# ---------------------------------------------------------------------------
 def evaluate(model, train, val, test, itemnum, args, mode='test'):
-    """
-    For every sampled user we rank the held-out item against
-    `args.num_neg_eval` random negatives (standard SASRec protocol).
-    """
+    """Full-ranking eval. Score the held-out item against the whole catalogue,
+    mask items already in the user's history, and report Recall@{10,20} and
+    NDCG@{10,20} averaged over all users (or over args.eval_users users if
+    that flag is > 0)."""
     model.eval()
     eval_dict = test if mode == 'test' else val
     ks = [10, 20]
@@ -176,53 +201,62 @@ def evaluate(model, train, val, test, itemnum, args, mode='test'):
     metrics.update({f'NDCG@{k}': 0.0 for k in ks})
 
     users = list(eval_dict.keys())
-    sample = random.sample(users, min(len(users), args.eval_users))
+    if args.eval_users and args.eval_users < len(users):
+        users = random.sample(users, args.eval_users)
     n_used = 0
+    bs = args.batch_size
 
-    for u in sample:
-        if len(train[u]) < 1:
+    for start in range(0, len(users), bs):
+        batch_users = users[start:start + bs]
+        seqs, gts, masks_per_user = [], [], []
+        for u in batch_users:
+            if len(train[u]) < 1:
+                continue
+            history = train[u] + (val[u] if mode == 'test' else [])
+            seq = np.zeros([args.maxlen], dtype=np.int32)
+            idx = args.maxlen - 1
+            for it in reversed(history):
+                seq[idx] = it
+                idx -= 1
+                if idx == -1:
+                    break
+            gt = eval_dict[u][0]
+            seqs.append(seq)
+            gts.append(gt)
+            interacted = set(train[u]) | set(val[u]) | set(test[u])
+            masks_per_user.append(list(interacted - {gt}))
+
+        if not seqs:
             continue
 
-        history = train[u] + (val[u] if mode == 'test' else [])
-        seq = np.zeros([args.maxlen], dtype=np.int32)
-        idx = args.maxlen - 1
-        for it in reversed(history):
-            seq[idx] = it
-            idx -= 1
-            if idx == -1:
-                break
-
-        ground_truth = eval_dict[u][0]
-        rated = set(train[u] + val[u] + test[u])
-        candidates = [ground_truth]
-        while len(candidates) < args.num_neg_eval + 1:
-            t = np.random.randint(1, itemnum + 1)
-            if t not in rated:
-                candidates.append(t)
-
+        seqs_np = np.stack(seqs)
         with torch.no_grad():
-            scores = -model.predict(np.array([seq]), np.array(candidates))[0]
-            rank = scores.argsort().argsort()[0].item()
+            hidden = model.forward(seqs_np)[:, -1, :]
+            scores = hidden @ model.item_emb.weight.T
+            scores[:, 0] = float('-inf')                # padding row
+            for i, mask_items in enumerate(masks_per_user):
+                if mask_items:
+                    scores[i, mask_items] = float('-inf')
+            gt_idx = torch.LongTensor(gts).to(scores.device).unsqueeze(1)
+            gt_scores = scores.gather(1, gt_idx)
+            ranks = (scores > gt_scores).sum(dim=1).cpu().numpy()
 
-        for k in ks:
-            if rank < k:
-                metrics[f'Recall@{k}'] += 1
-                metrics[f'NDCG@{k}']   += 1.0 / np.log2(rank + 2)
-        n_used += 1
+        for r in ranks:
+            for k in ks:
+                if r < k:
+                    metrics[f'Recall@{k}'] += 1
+                    metrics[f'NDCG@{k}']   += 1.0 / np.log2(r + 2)
+            n_used += 1
 
     for key in metrics:
         metrics[key] /= max(n_used, 1)
     return metrics
 
 
-# ---------------------------------------------------------------------------
-# 5. TRAINING (full-sequence next-item prediction with negative sampling)
-# ---------------------------------------------------------------------------
 def build_batch(users, train, itemnum, maxlen):
-    """
-    For each user produce (seq, pos, neg) arrays of length `maxlen`.
-    seq[i]=input item, pos[i]=next item target, neg[i]=random unseen item.
-    """
+    """Produce (seq, pos, neg) arrays of length maxlen for each user, where
+    seq[i] is the input item, pos[i] the next-item target, and neg[i] a
+    random item not in the user's history."""
     S, P, N = [], [], []
     for u in users:
         hist = train[u]
@@ -266,7 +300,7 @@ def train_model(model, train, val, test, itemnum, args):
             seq, pos, neg = build_batch(batch_users, train, itemnum, args.maxlen)
 
             optimizer.zero_grad()
-            hidden = model(seq)                                           # [B,L,H]
+            hidden = model(seq)
             pos_emb = model.item_emb(torch.LongTensor(pos).to(args.device))
             neg_emb = model.item_emb(torch.LongTensor(neg).to(args.device))
 
@@ -301,9 +335,6 @@ def train_model(model, train, val, test, itemnum, args):
     return best_state, history
 
 
-# ---------------------------------------------------------------------------
-# 6. MAIN
-# ---------------------------------------------------------------------------
 def main():
     args = parse_args()
     args.device = pick_device(args.device)
@@ -329,7 +360,6 @@ def main():
     for k, v in test_m.items():
         print(f"  {k}: {v:.4f}")
 
-    # append a machine-readable record
     record = {
         'tag': args.tag,
         'hidden_units': args.hidden_units,
